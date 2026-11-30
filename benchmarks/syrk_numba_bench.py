@@ -4,6 +4,9 @@
 import os
 import sys
 import time
+from pathlib import Path
+from statistics import median
+from types import FunctionType
 
 # Set single-threaded execution for external BLAS libraries to ensure reproducible benchmarks
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
@@ -830,10 +833,211 @@ def run_benchmark(matrix_size, alpha, beta,
     return results
 
 
+def _specialize_tuning_kernel(fn, **constants):
+    """Give each candidate its own compile-time tile constants."""
+    namespace = {**fn.__globals__, **constants}
+    return FunctionType(fn.__code__, namespace, fn.__name__, fn.__defaults__)
+
+
+def _measure_tuning_kernel(kernel, X, C_initial, expected, alpha, beta, upper,
+                           task_lookup, reps):
+    C = C_initial.copy()
+    args = (X, C, alpha, beta, upper, *task_lookup)
+    kernel(*args)
+    np.testing.assert_allclose(C, expected, rtol=1e-5, atol=1e-5)
+    inactive = (np.tril_indices(C.shape[0], -1) if upper
+                else np.triu_indices(C.shape[0], 1))
+    np.testing.assert_array_equal(C[inactive], C_initial[inactive])
+
+    samples = []
+    for _ in range(reps):
+        np.copyto(C, C_initial)
+        start = time.perf_counter()
+        kernel(*args)
+        samples.append((time.perf_counter() - start) * 1000)
+    return median(samples)
+
+
+def _plot_tuning_results(sizes, times, inner, outer, grid, title, output):
+    fig, (bar, heat) = plt.subplots(1, 2, figsize=(11, 4.5), layout="constrained")
+    bars = bar.bar([str(size) for size in sizes], times, color="#337a9c")
+    bars[int(np.argmin(times))].set_color("#1a5846")
+    bar.bar_label(bars, fmt="%.2f", padding=3)
+    bar.set_ylim(0, max(times) * 1.2)
+    bar.set(xlabel="BS", ylabel="Median kernel time (ms)", title="V11 block size")
+
+    image = heat.imshow(grid, cmap="Blues_r", aspect="auto")
+    heat.set_xticks(range(len(inner)), labels=inner)
+    heat.set_yticks(range(len(outer)), labels=outer)
+    heat.set(xlabel="L1", ylabel="L2", title="V16 two-level tiling (ms)")
+    best = np.unravel_index(np.nanargmin(grid), grid.shape)
+    for row, col in np.ndindex(grid.shape):
+        elapsed = grid[row, col]
+        if not np.isfinite(elapsed):
+            continue
+        label = f"{elapsed:.2f}" + ("\nbest" if (row, col) == best else "")
+        color = "white" if image.norm(elapsed) < 0.4 else "black"
+        heat.text(col, row, label, ha="center", va="center", color=color, fontsize=8)
+    fig.colorbar(image, ax=heat, label="Median kernel time (ms)")
+    fig.suptitle(title)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output, dpi=180)
+    plt.close(fig)
+
+
+def _plot_tuning_stage(bs_times, v16_times, title, output):
+    sizes = sorted(bs_times)
+    times = [bs_times[bs] for bs in sizes]
+    outer = sorted({l2 for l2, _ in v16_times})
+    inner = sorted({l1 for _, l1 in v16_times})
+    grid = np.array([[v16_times.get((l2, l1), np.nan) for l1 in inner] for l2 in outer])
+    _plot_tuning_results(sizes, times, inner, outer, grid, title, output)
+
+
+def _plot_tuning_summary(v11, v16, title, output):
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.5), layout="constrained", sharey=True)
+    for ax, name, results in zip(axes, ("V11", "V16"), (v11, v16)):
+        configs, times = zip(*results)
+        bars = ax.bar(range(3), times, color=["#8b9baa", "#337a9c", "#1a5846"])
+        ax.bar_label(bars, fmt="%.3f ms", padding=3)
+        ax.set_xticks(
+            range(3),
+            [f"{stage}\n{config}" for stage, config in zip(
+                ("Default", "Coarse best", "Final best"), configs
+            )],
+        )
+        ax.set_title(name)
+    axes[0].set_ylabel("Median kernel time (ms)")
+    axes[0].set_ylim(0, 1.25 * max(t for _, t in (*v11, *v16)))
+    fig.suptitle(title)
+    fig.savefig(output, dpi=180)
+    plt.close(fig)
+
+
+def _fine_tile_sizes(center, coarse_sizes):
+    """Refine the interval bounded by the nearest sampled sizes."""
+    sizes = sorted(set(coarse_sizes))
+    index = sizes.index(center)
+    lower = sizes[max(0, index - 1)]
+    upper = sizes[min(len(sizes) - 1, index + 1)]
+    # Use step 8 for local intervals, increasing it for broad intervals.
+    step = 8 * max(1, (upper - lower + 63) // 64)
+    return sorted({lower, center, upper, *range(lower, upper + 1, step)})
+
+
+def tune_tiles(n, k, alpha, beta, trans, uplo, output, reps=9):
+    """Time tile configurations at one problem size, with setup outside timing."""
+    from numba import get_num_threads
+
+    rng = np.random.default_rng(42)
+    X = rng.standard_normal((n, k))
+    A = X if trans == "N" else X.T.copy()
+    C_initial = rng.standard_normal((n, n))
+    X, upper = prepare(A, C_initial, trans, uplo)
+    expected = reference(X, C_initial, alpha, beta, upper)
+
+    bs_times = {}
+    v16_times = {}
+    task_lookups = {}
+
+    def measure_bs(bs):
+        if bs < 8 or bs in bs_times:
+            return
+        kernel = njit(parallel=True, fastmath=True)(
+            _specialize_tuning_kernel(v11_diagonal_fastpath.py_func, BS=bs)
+        )
+        elapsed = _measure_tuning_kernel(
+            kernel, X, C_initial, expected, alpha, beta, upper, (), reps
+        )
+        bs_times[bs] = elapsed
+        print(f"V11 BS={bs:>3}: {elapsed:.3f} ms  PASS", flush=True)
+
+    def measure_v16(l2, l1):
+        if not 8 <= l1 <= l2 or (l2, l1) in v16_times:
+            return
+        if l2 not in task_lookups:
+            build_lookup = _specialize_tuning_kernel(prepare_triangular_task_lookup, L2=l2)
+            task_lookups[l2] = build_lookup(n)
+        kernel = njit(parallel=True, fastmath=True)(
+            _specialize_tuning_kernel(v16_diagonal_multioutput.py_func, L1=l1, L2=l2)
+        )
+        elapsed = _measure_tuning_kernel(
+            kernel, X, C_initial, expected, alpha, beta, upper, task_lookups[l2], reps
+        )
+        v16_times[l2, l1] = elapsed
+        print(f"V16 L2={l2:>3}, L1={l1:>3}: {elapsed:.3f} ms  PASS", flush=True)
+
+    print("Coarse tile search", flush=True)
+    for bs in sorted({8, 16, 32, 64, 128, 256, 512, BS}):
+        measure_bs(bs)
+    for l2 in sorted({16, 32, 64, 128, 256, L2}):
+        for l1 in sorted({16, 32, 64, 128, l2, L1}):
+            measure_v16(l2, l1)
+
+    coarse_bs = min(bs_times, key=bs_times.get)
+    coarse_l2, coarse_l1 = min(v16_times, key=v16_times.get)
+    output = Path(output)
+    coarse_output = output.with_stem(f"{output.stem}_coarse")
+    fine_output = output.with_stem(f"{output.stem}_fine")
+    title = f"SYRK · N={n}, K={k} · {get_num_threads()} Numba threads"
+    _plot_tuning_stage(bs_times, v16_times, f"Coarse search · {title}", coarse_output)
+
+    print(
+        f"Fine tile search near BS={coarse_bs} and L2={coarse_l2}, L1={coarse_l1}",
+        flush=True,
+    )
+    fine_bs = _fine_tile_sizes(coarse_bs, bs_times)
+    fine_outer = _fine_tile_sizes(coarse_l2, (l2 for l2, _ in v16_times))
+    fine_inner = _fine_tile_sizes(coarse_l1, (l1 for _, l1 in v16_times))
+    fine_pairs = [
+        (l2, l1)
+        for l2 in fine_outer
+        for l1 in fine_inner
+        if l1 <= l2
+    ]
+    print(
+        f"Fine grid: {len(fine_bs)} V11 and {len(fine_pairs)} V16 configurations "
+        "(including reused results)",
+        flush=True,
+    )
+    for bs in fine_bs:
+        measure_bs(bs)
+    for l2, l1 in fine_pairs:
+        measure_v16(l2, l1)
+    _plot_tuning_stage(
+        {bs: bs_times[bs] for bs in fine_bs},
+        {pair: v16_times[pair] for pair in fine_pairs},
+        f"Fine search · {title}",
+        fine_output,
+    )
+
+    best_bs = min(bs_times, key=bs_times.get)
+    best_l2, best_l1 = min(v16_times, key=v16_times.get)
+    print(f"Best V11: BS={best_bs} ({bs_times[best_bs]:.3f} ms)")
+    print(f"Best V16: L2={best_l2}, L1={best_l1} ({v16_times[best_l2, best_l1]:.3f} ms)")
+    print(f"Measured {len(bs_times)} V11 and {len(v16_times)} V16 configurations")
+
+    _plot_tuning_summary(
+        [(f"BS={bs}", bs_times[bs]) for bs in (BS, coarse_bs, best_bs)],
+        [
+            (f"L2={l2}, L1={l1}", v16_times[l2, l1])
+            for l2, l1 in ((L2, L1), (coarse_l2, coarse_l1), (best_l2, best_l1))
+        ],
+        f"Tuning results · {title}",
+        output,
+    )
+    for image_path in (coarse_output, fine_output, output):
+        print(f"Saved {image_path}")
+
+
 # ---------------------------------------------------------
 # Formatting and Output Execution
 # ---------------------------------------------------------
 if __name__ == "__main__":
+    tune = "--tune" in sys.argv[1:]
+    if tune:
+        sys.argv.remove("--tune")
+
     # Get user input for matrix dimensions N and K
     N_input = 700
     K_input = 300
@@ -860,6 +1064,14 @@ if __name__ == "__main__":
         raise ValueError("trans must be 'N', 'T' or 'C'")
     if uplo_input not in ('U', 'L'):
         raise ValueError("uplo must be 'U' or 'L'")
+
+    if tune:
+        if N_input < 1 or K_input < 1:
+            raise ValueError("N and K must be positive")
+        if len(sys.argv) <= 7:
+            img_path = f"syrk_tile_tuning_N{N_input}_K{K_input}.png"
+        tune_tiles(N_input, K_input, alpha_input, beta_input, trans_input, uplo_input, img_path)
+        sys.exit(0)
 
     print(f"\nRunning SYRK Benchmarks for Matrix Size {N_input}x{K_input} "
           f"(alpha={alpha_input}, beta={beta_input}, "
