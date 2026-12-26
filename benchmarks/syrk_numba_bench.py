@@ -1,6 +1,7 @@
 
 # reference material: https://netlib.org/lapack/explore-html/d4/d6e/group__herk_ga09ec411a6b845c47efb0bc8bd3283b03.html
 
+import argparse
 import os
 import sys
 import time
@@ -12,6 +13,15 @@ from types import FunctionType
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 os.environ["OMP_NUM_THREADS"] = "1"
+
+ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    os.environ["MPLBACKEND"] = "Agg"
+    # Respect CPU affinity and the per-task allocation on a shared node.
+    available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    allocated = int(os.getenv("SLURM_CPUS_PER_TASK", "1" if "SLURM_JOB_ID" in os.environ else available))
+    requested = int(os.getenv("NUMBA_NUM_THREADS", min(8, available)))
+    os.environ["NUMBA_NUM_THREADS"] = str(max(1, min(requested, allocated, available)))
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -1030,77 +1040,258 @@ def tune_tiles(n, k, alpha, beta, trans, uplo, output, reps=9):
         print(f"Saved {image_path}")
 
 
-# ---------------------------------------------------------
-# Formatting and Output Execution
-# ---------------------------------------------------------
-if __name__ == "__main__":
-    tune = "--tune" in sys.argv[1:]
-    if tune:
-        sys.argv.remove("--tune")
+def _make_strip_kernel(tile_columns, jam, mask):
+    @njit(parallel=True, fastmath=True)
+    def kernel(x, c, a, b, upper):
+        n, k = x.shape
+        width = 64 if tile_columns else n
+        for block in prange((n + 63) // 64):
+            first = block * 64
+            for col in range(first if tile_columns else 0, n, width):
+                end = min(col + width, n)
+                for i in range(first, min(first + 64, n)):
+                    j = col if mask else max(i, col)
+                    if jam:
+                        while j + 3 < end:
+                            s0 = s1 = s2 = s3 = 0.0
+                            for l in range(k):
+                                v = x[i, l]
+                                s0 += v * x[j, l]
+                                s1 += v * x[j+1, l]
+                                s2 += v * x[j+2, l]
+                                s3 += v * x[j+3, l]
+                            c[i, j] = a*s0 + b*c[i, j]
+                            c[i, j+1] = a*s1 + b*c[i, j+1]
+                            c[i, j+2] = a*s2 + b*c[i, j+2]
+                            c[i, j+3] = a*s3 + b*c[i, j+3]
+                            j += 4
+                    for jj in range(j, end):
+                        s = 0.0
+                        for l in range(k):
+                            s += x[i, l] * x[jj, l]
+                        old = c[i, jj]
+                        if mask:
+                            m = float(np.int64(jj >= i))
+                            c[i, jj] = m*(a*s + b*old) + (1.0-m)*old
+                        else:
+                            c[i, jj] = a*s + b*old
+    return kernel
 
-    # Get user input for matrix dimensions N and K
-    N_input = 700
-    K_input = 300
-    alpha_input = 1.25
-    beta_input = -0.4
-    trans_input = 'N'
-    uplo_input = 'U'
-    if len(sys.argv) > 1:
-        N_input = int(sys.argv[1])
-    if len(sys.argv) > 2:
-        K_input = int(sys.argv[2])
-    if len(sys.argv) > 3:
-        alpha_input = float(sys.argv[3])
-    if len(sys.argv) > 4:
-        beta_input = float(sys.argv[4])
-    if len(sys.argv) > 5:
-        trans_input = sys.argv[5].upper()
-    if len(sys.argv) > 6:
-        uplo_input = sys.argv[6].upper()
-    img_path = f"syrk_benchmark_N{N_input}_K{K_input}.png"
-    if len(sys.argv) > 7:
-        img_path = sys.argv[7]
-    if trans_input not in ('N', 'T', 'C'):
-        raise ValueError("trans must be 'N', 'T' or 'C'")
-    if uplo_input not in ('U', 'L'):
-        raise ValueError("uplo must be 'U' or 'L'")
 
-    if tune:
-        if N_input < 1 or K_input < 1:
-            raise ValueError("N and K must be positive")
-        if len(sys.argv) <= 7:
-            img_path = f"syrk_tile_tuning_N{N_input}_K{K_input}.png"
-        tune_tiles(N_input, K_input, alpha_input, beta_input, trans_input, uplo_input, img_path)
-        sys.exit(0)
+def compare_tiling():
+    rng = np.random.default_rng(42)
+    x = rng.standard_normal((700, 300))
+    initial = rng.standard_normal((700, 700))
+    expected = reference(x, initial, 1.25, -0.4, True)
+    for name, flags in [
+        ("1D", (False, False, False)),
+        ("1D jam", (False, True, False)),
+        ("2D", (True, False, False)),
+        ("2D jam", (True, True, False)),
+        ("1D mask", (False, False, True)),
+    ]:
+        ms = _measure_tuning_kernel(
+            _make_strip_kernel(*flags), x, initial, expected, 1.25, -0.4, True, (), 9
+        )
+        print(f"{name:8} {ms:.3f} ms")
 
-    print(f"\nRunning SYRK Benchmarks for Matrix Size {N_input}x{K_input} "
-          f"(alpha={alpha_input}, beta={beta_input}, "
-          f"trans={trans_input}, uplo={uplo_input})...\n")
-    benchmark_data = run_benchmark((N_input, K_input), alpha_input, beta_input,
-                                   trans_input, uplo_input)
 
-    py_elapsed = benchmark_data[0][2]  # Reference execution time for pure Python naive
+def render_animation(output):
+    from matplotlib import font_manager
+    from PIL import Image, ImageDraw, ImageFont
 
-    # Table Header Formatting
-    header = f"| {'Baseline Implementation':<33} | {'GFLOP/s':<10} | {'Abs Speedup':<12} | {'Rel Speedup':<12} | {'Correct':<8} |"
-    #divider = "-" * len(header)
-    divider = "| :---" * (len(header.split("|"))-2) + " |"
+    def frame(step):
+        image = Image.new("RGB", (880, 416), "#f8fafc")
+        draw = ImageDraw.Draw(image)
+        ink, teal, gold = "#162b49", "#08766e", "#ffcf77"
 
-    #print(divider)
-    print(header)
-    print(divider)
+        def label(x, y, value, size=18, color=ink, anchor="lm"):
+            draw.text((x, y), str(value), font=ImageFont.truetype(font, size),
+                      fill=color, anchor=anchor)
 
-    prev_elapsed = None
+        def cell(x, y, value, fill, color=ink):
+            draw.rounded_rectangle((x, y, x+34, y+34), 5, fill=fill)
+            label(x+17, y+17, value, color=color, anchor="mm")
 
-    for name, gflops, elapsed, is_correct in benchmark_data:
-        abs_speedup = py_elapsed / elapsed
-        rel_speedup = (prev_elapsed / elapsed) if prev_elapsed is not None else 1.0
-        status = "PASS" if is_correct else "FAIL"
+        title = ("Map the three active tiles", "Accumulate four dots together",
+                 "Write the first four outputs")
+        phase = 0 if step < 3 else 1 if step < 7 else 2
+        label(32, 36, f"0{phase+1}    {title[phase]}", 26)
+        label(32, 83, "C    /    upper triangle", color=teal)
+        for i in range(8):
+            for j in range(8):
+                task = i//4 + j//4
+                value, fill, color = "", "#e7ebf1", ink
+                if j >= i:
+                    value, fill = task, "#d3e6f1"
+                    if phase == 0 and task == step:
+                        fill, color = teal, "white"
+                    if phase and i == 0 and j < 4:
+                        value, fill = ("s"+str(j), gold) if phase == 1 else (result[j], gold)
+                cell(32+37*j+5*(j//4), 104+37*i+5*(i//4), value, fill, color)
 
-        print(f"| {name:<33} | {gflops:10.3f} | {abs_speedup:12.2f}x | {rel_speedup:12.2f}x | {status:<8} |")
-        prev_elapsed = elapsed
+        if phase == 0:
+            label(396, 122, "Task ID")
+            label(503, 122, "Tile (row, column)")
+            label(752, 122, "Dots")
+            for t, (r, c) in enumerate([(0, 0), (0, 1), (1, 1)]):
+                y = 170 + 52*t
+                cell(398, y-17, t, gold if step == t else "#d3e6f1")
+                label(555, y, (r, c))
+                label(762, y, 10 if r == c else 16)
+            label(396, 354, "Gray cells keep their original values.", color=teal)
+        else:
+            count = min(step-2, 4)
+            label(396, 83, "X    /    rows 0 to 3", color=teal)
+            label(675, 83, "Partial sums", color=teal)
+            for j, row in enumerate(rows):
+                y = 104 + 45*j
+                for l, x in enumerate(row):
+                    cell(396+46*l, y, x, gold if l == count-1 else "#d3e6f1")
+                label(675, y+17, f"s{j} = {sum(x*y for x,y in zip(rows[0][:count], row))}")
+            if phase == 1:
+                label(396, 319, f"Column {count} of 4", 21)
+                label(396, 360, f"Multiply each highlighted entry by {rows[0][count-1]}.")
+            else:
+                label(396, 319, "Each original entry is 6.", 21)
+                label(396, 360, "C[0, j] = 2 × s[j] + 0.5 × 6")
+        return image
 
-    #print(divider)
+
+    font = font_manager.findfont("DejaVu Sans")
+    rows = [(1, 2, 3, 1), (2, 0, 1, 2), (3, 1, 2, 0), (1, 0, 2, 3)]
+    result = [2*sum(x*y for x, y in zip(rows[0], row)) + 3 for row in rows]
+    frames = [frame(step) for step in range(8)]
+    frames[0].save(output, save_all=True, append_images=frames[1:],
+                   duration=[1300]*3 + [1100]*4 + [2600], loop=0)
+
+
+def compare_roofline(out):
+    from itertools import product
+    from time import perf_counter
+    from numba import get_num_threads, threading_layer
+    from threadpoolctl import ThreadpoolController
+
+    sys.path.insert(0, str(ROOT / "demos"))
+    import run_roofline as bart
+
+    pools = ThreadpoolController().select(user_api="blas")
+    backends = {lib["internal_api"] for lib in pools.info()}
+    if not backends:
+        raise RuntimeError("No controllable BLAS library detected by threadpoolctl")
+    backend = "/".join(sorted(backends))
+    print("Detected BLAS libraries:", backend)
+    sizes = (250, 500, 1000, 2000)
+    out.mkdir(parents=True, exist_ok=True)
+    machine = bart.rl.load_machine(out)
+    roofs = bart.rl.build_roofs(machine)
+    threads = get_num_threads()
+    results = []
+    extra_points = []
+    for n, k in [*product(sizes, repeat=2), (700, 300)]:
+        rng = np.random.default_rng(42)
+        x = rng.standard_normal((n, k))
+        initial = rng.standard_normal((n, n))
+        c = initial.copy()
+        expected = reference(x, initial, 1.25, -.4, True)
+        lookup = prepare_triangular_task_lookup(n)
+        methods = (v16_diagonal_multioutput.__name__, v17_blas_dsyrk.__name__)
+        samples = {method: [] for method in methods}
+
+        def invoke(method):
+            syrk(x, c, 1.25, -.4, method=method, task_lookup=lookup)
+
+        # Keep the thread pool stable throughout each timed batch.
+        for batch in range(3):
+            for method in (methods if batch % 2 == 0 else methods[::-1]):
+                limit = 1 if method == methods[0] else threads
+                with pools.limit(limits=limit):
+                    if any(lib["num_threads"] != limit for lib in pools.info()):
+                        raise RuntimeError(f"BLAS cannot use {limit} threads. Try a smaller NUMBA_NUM_THREADS.")
+                    for _ in range(3):
+                        np.copyto(c, initial)
+                        invoke(method)
+                    np.testing.assert_allclose(c, expected, rtol=1e-5, atol=1e-5)
+                    for _ in range(5):
+                        start = perf_counter()
+                        np.copyto(c, initial)
+                        invoke(method)
+                        samples[method].append(perf_counter() - start)
+
+        rows = []
+        for method, timings in samples.items():
+            seconds = median(timings)
+            rows.append(dict(name=method, gflops=n*(n+1)*k/seconds/1e9, elapsed=seconds,
+                             correct=True, parallel=True, python=False, numba=method == methods[0]))
+        run = dict(kernel="syrk", n=n, globals={"K": k}, rows=rows, threading_layer=threading_layer())
+        res = bart.analyze(run, roofs)
+        for point, name, family in zip(res["points"], ("V16", "V17"), (16, 17), strict=True):
+            point.update(name=f"{name} {n} × {k}", family=family, N=n, K=k)
+        print(n, k, [round(point["P"], 2) for point in res["points"]], flush=True)
+        if (n, k) == (700, 300):
+            extra_points = res["points"]
+        else:
+            results.append(res)
+    points = [p for res in results for p in res["points"]]
+    notes = [
+        f"V16: Numba parallel, BLAS capped at 1 thread. V17: SciPy / {backend} with the same total thread budget.",
+        "Median of 15 calls per method, including output reset and V17 layout copies. Bytes use Bart's ideal-reuse estimate.",
+        bart.rl.roof_source_note(roofs),
+    ]
+    fig = bart.rl.roofline_figure(points, roofs,
+        f"SYRK Roofline · V16 vs V17 {backend} ({threads}-thread budget)",
+        f"{machine['cpu']} · {threads} threads · Numba {threading_layer()}", notes, theme=bart.THEME)
+    bart.rl.save_figure(fig, out, "v16_v17_roofline")
+    bart.rl.write_csv(points + extra_points, out / "v16_v17_roofline.csv",
+                      cpu=machine["cpu"], extra=[("N", "N"), ("K", "K")])
+
+
+
+def main():
+    parser = argparse.ArgumentParser(description="FP64 SYRK benchmark")
+    modes = parser.add_mutually_exclusive_group()
+    for flag, help_text in [
+        ("test", "run correctness checks"),
+        ("compare", "compare 1D/2D tiling, jamming and masking"),
+        ("animate", "render the triangular schedule as a GIF"),
+        ("roofline", "compare V16 and DSYRK using equal thread budgets"),
+        ("tune", "search BS and L2/L1 sizes"),
+    ]:
+        modes.add_argument("--" + flag, action="store_true", help=help_text)
+    parser.add_argument("n", type=int, nargs="?", default=700)
+    parser.add_argument("k", type=int, nargs="?", default=300)
+    parser.add_argument("alpha", type=float, nargs="?", default=1.25)
+    parser.add_argument("beta", type=float, nargs="?", default=-0.4)
+    parser.add_argument("trans", type=str.upper, choices="NTC", nargs="?", default="N")
+    parser.add_argument("uplo", type=str.upper, choices="UL", nargs="?", default="U")
+    parser.add_argument("image", type=Path, nargs="?", help="benchmark or tuning plot path")
+    parser.add_argument("--out", type=Path, default=Path("build/syrk"), help="output directory")
+    args = parser.parse_args()
+    if args.n < 1 or args.k < 1:
+        parser.error("N and K must be positive")
+    if args.test:
+        return test_all()
+    if args.compare:
+        return compare_tiling()
+    args.out.mkdir(parents=True, exist_ok=True)
+    if args.animate:
+        return render_animation(args.out / "syrk.gif")
+    if args.roofline:
+        return compare_roofline(args.out)
+
+    prefix = "syrk_tile_tuning" if args.tune else "syrk_benchmark"
+    img_path = args.image or args.out / f"{prefix}_N{args.n}_K{args.k}.png"
+    img_path.parent.mkdir(parents=True, exist_ok=True)
+    if args.tune:
+        return tune_tiles(args.n, args.k, args.alpha, args.beta, args.trans, args.uplo, img_path)
+
+    benchmark_data = run_benchmark((args.n, args.k), args.alpha, args.beta, args.trans, args.uplo)
+    print(f"N={args.n} K={args.k} TRANS={args.trans} UPLO={args.uplo} (V00 capped at 128 x 128)")
+    print(f"{'Method':33} {'GFLOP/s':>12} {'ms':>12}    Check")
+    for name, gflops, elapsed, correct in benchmark_data:
+        print(f"{name:33} {gflops:12.3f} {elapsed*1000:12.3f}    {'PASS' if correct else 'FAIL'}")
+    if not all(row[3] for row in benchmark_data):
+        raise AssertionError("SYRK reference check failed")
 
     # Plotting Output
     names = [row[0] for row in benchmark_data]
@@ -1121,10 +1312,17 @@ if __name__ == "__main__":
         )
 
     plt.ylabel("GFLOP/s (Higher is better)")
-    plt.title(f"Numba SYRK Benchmark Performance (N={N_input}, K={K_input})")
+    plt.title(f"Numba SYRK Benchmark Performance (N={args.n}, K={args.k})")
     plt.xticks(rotation=45, ha="right")
     plt.yscale("log")
     plt.grid(True, which="both", ls="--", alpha=0.5)
     plt.tight_layout()
     # save the plot as a PNG file
     plt.savefig(img_path, dpi=300)
+
+    plt.close()
+    print(f"Saved {img_path}")
+
+
+if __name__ == "__main__":
+    main()
