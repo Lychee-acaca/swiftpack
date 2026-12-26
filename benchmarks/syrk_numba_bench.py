@@ -864,52 +864,46 @@ def _measure_tuning_kernel(kernel, X, C_initial, expected, alpha, beta, upper,
         np.copyto(C, C_initial)
         start = time.perf_counter()
         kernel(*args)
-        samples.append((time.perf_counter() - start) * 1000)
-    return median(samples)
+        samples.append(time.perf_counter() - start)
+    n, k = X.shape
+    return n * (n + 1) * k / median(samples) / 1e9
 
 
-def _plot_tuning_results(sizes, times, inner, outer, grid, title, output):
-    fig, (bar, heat) = plt.subplots(1, 2, figsize=(11, 4.5), layout="constrained")
-    bars = bar.bar([str(size) for size in sizes], times, color="#337a9c")
-    bars[int(np.argmin(times))].set_color("#1a5846")
-    bar.bar_label(bars, fmt="%.2f", padding=3)
-    bar.set_ylim(0, max(times) * 1.2)
-    bar.set(xlabel="BS", ylabel="Median kernel time (ms)", title="V11 block size")
+def _plot_tuning_stage(bs_rates, v16_rates, title, output):
+    fig, (bar, panel) = plt.subplots(1, 2, figsize=(12, 4.8), layout="constrained")
+    sizes = sorted(bs_rates)
+    bars = bar.bar([str(size) for size in sizes], [bs_rates[s] for s in sizes], color="skyblue", edgecolor="navy")
+    bars[sizes.index(max(bs_rates, key=bs_rates.get))].set_facecolor("steelblue")
+    bar.bar_label(bars, fmt="%.1f", padding=3, fontsize=9)
+    bar.set(xlabel="BS", title="V11 block size", ylim=(0, 1.2 * max(bs_rates.values())))
 
-    image = heat.imshow(grid, cmap="Blues_r", aspect="auto")
-    heat.set_xticks(range(len(inner)), labels=inner)
-    heat.set_yticks(range(len(outer)), labels=outer)
-    heat.set(xlabel="L1", ylabel="L2", title="V16 two-level tiling (ms)")
-    best = np.unravel_index(np.nanargmin(grid), grid.shape)
-    for row, col in np.ndindex(grid.shape):
-        elapsed = grid[row, col]
-        if not np.isfinite(elapsed):
-            continue
-        label = f"{elapsed:.2f}" + ("\nbest" if (row, col) == best else "")
-        color = "white" if image.norm(elapsed) < 0.4 else "black"
-        heat.text(col, row, label, ha="center", va="center", color=color, fontsize=8)
-    fig.colorbar(image, ax=heat, label="Median kernel time (ms)")
+    outer = sorted({l2 for l2, _ in v16_rates})
+    for l1 in sorted({l1 for _, l1 in v16_rates}):
+        pairs = [(i, v16_rates[l2, l1]) for i, l2 in enumerate(outer) if (l2, l1) in v16_rates]
+        panel.plot(*zip(*pairs), marker="o", label=str(l1))
+    l2, l1 = max(v16_rates, key=v16_rates.get)
+    panel.scatter(outer.index(l2), v16_rates[l2, l1], s=160, marker="*", zorder=5,
+                  color="#ffbe44", edgecolor="#402900")
+    panel.set_xticks(range(len(outer)), labels=outer)
+    panel.set(xlabel="L2", title=f"V16 peak at L2={l2}, L1={l1}",
+              ylim=(0, 1.15 * max(v16_rates.values())))
+    panel.legend(title="L1", loc="center left", bbox_to_anchor=(1, .5), frameon=False)
+    for ax in (bar, panel):
+        ax.set_ylabel("Effective GFLOP/s")
+        ax.set_axisbelow(True)
+        ax.grid(True, which="both", ls="--", alpha=0.5)
     fig.suptitle(title)
     output.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output, dpi=180)
+    fig.savefig(output, dpi=300)
     plt.close(fig)
-
-
-def _plot_tuning_stage(bs_times, v16_times, title, output):
-    sizes = sorted(bs_times)
-    times = [bs_times[bs] for bs in sizes]
-    outer = sorted({l2 for l2, _ in v16_times})
-    inner = sorted({l1 for _, l1 in v16_times})
-    grid = np.array([[v16_times.get((l2, l1), np.nan) for l1 in inner] for l2 in outer])
-    _plot_tuning_results(sizes, times, inner, outer, grid, title, output)
 
 
 def _plot_tuning_summary(v11, v16, title, output):
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.5), layout="constrained", sharey=True)
     for ax, name, results in zip(axes, ("V11", "V16"), (v11, v16)):
-        configs, times = zip(*results)
-        bars = ax.bar(range(3), times, color=["#8b9baa", "#337a9c", "#1a5846"])
-        ax.bar_label(bars, fmt="%.3f ms", padding=3)
+        configs, rates = zip(*results)
+        bars = ax.bar(range(3), rates, color="skyblue", edgecolor="navy")
+        ax.bar_label(bars, fmt="%.2f", padding=3)
         ax.set_xticks(
             range(3),
             [f"{stage}\n{config}" for stage, config in zip(
@@ -917,10 +911,12 @@ def _plot_tuning_summary(v11, v16, title, output):
             )],
         )
         ax.set_title(name)
-    axes[0].set_ylabel("Median kernel time (ms)")
+        ax.set_axisbelow(True)
+        ax.grid(True, which="both", ls="--", alpha=0.5)
+    axes[0].set_ylabel("Effective GFLOP/s")
     axes[0].set_ylim(0, 1.25 * max(t for _, t in (*v11, *v16)))
     fig.suptitle(title)
-    fig.savefig(output, dpi=180)
+    fig.savefig(output, dpi=300)
     plt.close(fig)
 
 
@@ -946,24 +942,24 @@ def tune_tiles(n, k, alpha, beta, trans, uplo, output, reps=9):
     X, upper = prepare(A, C_initial, trans, uplo)
     expected = reference(X, C_initial, alpha, beta, upper)
 
-    bs_times = {}
-    v16_times = {}
+    bs_rates = {}
+    v16_rates = {}
     task_lookups = {}
 
     def measure_bs(bs):
-        if bs < 8 or bs in bs_times:
+        if bs < 8 or bs in bs_rates:
             return
         kernel = njit(parallel=True, fastmath=True)(
             _specialize_tuning_kernel(v11_diagonal_fastpath.py_func, BS=bs)
         )
-        elapsed = _measure_tuning_kernel(
+        rate = _measure_tuning_kernel(
             kernel, X, C_initial, expected, alpha, beta, upper, (), reps
         )
-        bs_times[bs] = elapsed
-        print(f"V11 BS={bs:>3}: {elapsed:.3f} ms  PASS", flush=True)
+        bs_rates[bs] = rate
+        print(f"V11 BS={bs:>3}: {rate:.3f} GFLOP/s  PASS", flush=True)
 
     def measure_v16(l2, l1):
-        if not 8 <= l1 <= l2 or (l2, l1) in v16_times:
+        if not 8 <= l1 <= l2 or (l2, l1) in v16_rates:
             return
         if l2 not in task_lookups:
             build_lookup = _specialize_tuning_kernel(prepare_triangular_task_lookup, L2=l2)
@@ -971,11 +967,11 @@ def tune_tiles(n, k, alpha, beta, trans, uplo, output, reps=9):
         kernel = njit(parallel=True, fastmath=True)(
             _specialize_tuning_kernel(v16_diagonal_multioutput.py_func, L1=l1, L2=l2)
         )
-        elapsed = _measure_tuning_kernel(
+        rate = _measure_tuning_kernel(
             kernel, X, C_initial, expected, alpha, beta, upper, task_lookups[l2], reps
         )
-        v16_times[l2, l1] = elapsed
-        print(f"V16 L2={l2:>3}, L1={l1:>3}: {elapsed:.3f} ms  PASS", flush=True)
+        v16_rates[l2, l1] = rate
+        print(f"V16 L2={l2:>3}, L1={l1:>3}: {rate:.3f} GFLOP/s  PASS", flush=True)
 
     print("Coarse tile search", flush=True)
     for bs in sorted({8, 16, 32, 64, 128, 256, 512, BS}):
@@ -984,21 +980,21 @@ def tune_tiles(n, k, alpha, beta, trans, uplo, output, reps=9):
         for l1 in sorted({16, 32, 64, 128, l2, L1}):
             measure_v16(l2, l1)
 
-    coarse_bs = min(bs_times, key=bs_times.get)
-    coarse_l2, coarse_l1 = min(v16_times, key=v16_times.get)
+    coarse_bs = max(bs_rates, key=bs_rates.get)
+    coarse_l2, coarse_l1 = max(v16_rates, key=v16_rates.get)
     output = Path(output)
     coarse_output = output.with_stem(f"{output.stem}_coarse")
     fine_output = output.with_stem(f"{output.stem}_fine")
     title = f"SYRK · N={n}, K={k} · {get_num_threads()} Numba threads"
-    _plot_tuning_stage(bs_times, v16_times, f"Coarse search · {title}", coarse_output)
+    _plot_tuning_stage(bs_rates, v16_rates, f"Coarse search · {title}", coarse_output)
 
     print(
         f"Fine tile search near BS={coarse_bs} and L2={coarse_l2}, L1={coarse_l1}",
         flush=True,
     )
-    fine_bs = _fine_tile_sizes(coarse_bs, bs_times)
-    fine_outer = _fine_tile_sizes(coarse_l2, (l2 for l2, _ in v16_times))
-    fine_inner = _fine_tile_sizes(coarse_l1, (l1 for _, l1 in v16_times))
+    fine_bs = _fine_tile_sizes(coarse_bs, bs_rates)
+    fine_outer = _fine_tile_sizes(coarse_l2, (l2 for l2, _ in v16_rates))
+    fine_inner = _fine_tile_sizes(coarse_l1, (l1 for _, l1 in v16_rates))
     fine_pairs = [
         (l2, l1)
         for l2 in fine_outer
@@ -1015,22 +1011,22 @@ def tune_tiles(n, k, alpha, beta, trans, uplo, output, reps=9):
     for l2, l1 in fine_pairs:
         measure_v16(l2, l1)
     _plot_tuning_stage(
-        {bs: bs_times[bs] for bs in fine_bs},
-        {pair: v16_times[pair] for pair in fine_pairs},
+        {bs: bs_rates[bs] for bs in fine_bs},
+        {pair: v16_rates[pair] for pair in fine_pairs},
         f"Fine search · {title}",
         fine_output,
     )
 
-    best_bs = min(bs_times, key=bs_times.get)
-    best_l2, best_l1 = min(v16_times, key=v16_times.get)
-    print(f"Best V11: BS={best_bs} ({bs_times[best_bs]:.3f} ms)")
-    print(f"Best V16: L2={best_l2}, L1={best_l1} ({v16_times[best_l2, best_l1]:.3f} ms)")
-    print(f"Measured {len(bs_times)} V11 and {len(v16_times)} V16 configurations")
+    best_bs = max(bs_rates, key=bs_rates.get)
+    best_l2, best_l1 = max(v16_rates, key=v16_rates.get)
+    print(f"Best V11: BS={best_bs} ({bs_rates[best_bs]:.3f} GFLOP/s)")
+    print(f"Best V16: L2={best_l2}, L1={best_l1} ({v16_rates[best_l2, best_l1]:.3f} GFLOP/s)")
+    print(f"Measured {len(bs_rates)} V11 and {len(v16_rates)} V16 configurations")
 
     _plot_tuning_summary(
-        [(f"BS={bs}", bs_times[bs]) for bs in (BS, coarse_bs, best_bs)],
+        [(f"BS={bs}", bs_rates[bs]) for bs in (BS, coarse_bs, best_bs)],
         [
-            (f"L2={l2}, L1={l1}", v16_times[l2, l1])
+            (f"L2={l2}, L1={l1}", v16_rates[l2, l1])
             for l2, l1 in ((L2, L1), (coarse_l2, coarse_l1), (best_l2, best_l1))
         ],
         f"Tuning results · {title}",
@@ -1090,83 +1086,200 @@ def compare_tiling():
         ("2D jam", (True, True, False)),
         ("1D mask", (False, False, True)),
     ]:
-        ms = _measure_tuning_kernel(
+        rate = _measure_tuning_kernel(
             _make_strip_kernel(*flags), x, initial, expected, 1.25, -0.4, True, (), 9
         )
-        print(f"{name:8} {ms:.3f} ms")
+        print(f"{name:8} {rate:.3f} GFLOP/s")
 
 
-def render_animation(output):
+def render_animations(output):
+    """Replay the nine SYRK examples using the presentation's input values."""
+    from itertools import product
     from matplotlib import font_manager
     from PIL import Image, ImageDraw, ImageFont
 
-    def frame(step):
-        image = Image.new("RGB", (880, 416), "#f8fafc")
+    x = np.array([[1, 2, 3, 1], [2, 0, 1, 2], [3, 1, 2, 0],
+                  [1, 0, 2, 3], [0, 2, 1, 1], [2, 1, 0, 2]])
+    old = np.array([[4, 6, 8, 2, 4, 6], [0, 2, 4, 6, 8, 2],
+                    [0, 0, 6, 8, 4, 2], [0, 0, 0, 4, 2, 6],
+                    [0, 0, 0, 0, 8, 4], [0, 0, 0, 0, 0, 6]])
+    dots = x @ x.T
+    new = 2 * dots + old // 2
+    active = list(zip(*np.triu_indices(6)))
+    off = list(product(range(2), range(2, 4)))
+    diag = [(0, 0), (0, 1), (1, 1)]
+    ink, teal, gold = "#142f49", "#087265", "#ffcd75"
+    path = font_manager.findfont("DejaVu Sans")
+    fonts = {s: ImageFont.truetype(path, s) for s in (15, 17, 20, 25)}
+    frames = []
+
+    def show(title, lines, rows=(), cols=range(4), focus=(), written=(),
+             grid=None, boxes=(), lookup_id=None, headings=("Input X", "Output C")):
+        image = Image.new("RGB", (960, 406), "#f7f9fc")
         draw = ImageDraw.Draw(image)
-        ink, teal, gold = "#162b49", "#08766e", "#ffcf77"
 
-        def label(x, y, value, size=18, color=ink, anchor="lm"):
-            draw.text((x, y), str(value), font=ImageFont.truetype(font, size),
-                      fill=color, anchor=anchor)
+        def text_at(left, top, value, size=17, color=ink, anchor="lm"):
+            draw.text((left, top), str(value), font=fonts[size], fill=color, anchor=anchor)
 
-        def cell(x, y, value, fill, color=ink):
-            draw.rounded_rectangle((x, y, x+34, y+34), 5, fill=fill)
-            label(x+17, y+17, value, color=color, anchor="mm")
+        text_at(28, 34, title, 25)
+        text_at(924, 34, f"STEP  {len(frames)+1:02}", 15, teal, "rm")
+        draw.line((28, 66, 932, 66), fill="#ccd7e1", width=2)
+        matrices = (x, old) if grid is None else grid
+        for side, (left, matrix, heading) in enumerate(zip((48, 310), matrices, headings)):
+            lookup = side and lookup_id is not None
+            text_at(left, 94, heading, 20, teal)
+            for j in range(matrix.shape[1]):
+                text_at(left+41*j+18, 127, ("ID", "r", "c")[j] if lookup else j, 15, anchor="mm")
+            for i, row in enumerate(matrix):
+                top = 145+41*i
+                if not lookup:
+                    text_at(left-17, top+18, i, 15, anchor="mm")
+                for j, value in enumerate(row):
+                    pos = (i, j)
+                    px = left+41*j
+                    fill, color = "#dce9f4", ink
+                    if grid is not None:
+                        if value == -1:
+                            value, fill = "", "#e9edf2"
+                        elif (matrix[i, 0] == lookup_id if lookup else pos in focus):
+                            fill = gold
+                    elif left == 48:
+                        if i in rows and j in cols:
+                            fill = gold
+                    elif i > j:
+                        value, fill = "", "#e9edf2"
+                    elif pos in written:
+                        value, fill, color = new[pos], teal, "white"
+                    elif pos in focus:
+                        fill = gold
+                    draw.rounded_rectangle((px, top, px+36, top+36), 5, fill=fill)
+                    text_at(px+18, top+18, value, 17, color, "mm")
+        for i, j in boxes:
+            px, py = 310+41*j, 145+41*i
+            draw.rounded_rectangle((px-2, py-2, px+79, py+79), 6, outline=teal, width=2)
+        draw.rounded_rectangle((585, 89, 936, 386), 14, fill="#e7f2f0")
+        for k, line in enumerate(lines):
+            size = 20 if k == 0 else 17
+            assert draw.textlength(line, font=fonts[size]) < 320, line
+            text_at(603, 124+44*k, line, size, teal if k == 0 else ink)
+        frames.append(image)
 
-        title = ("Map the three active tiles", "Accumulate four dots together",
-                 "Write the first four outputs")
-        phase = 0 if step < 3 else 1 if step < 7 else 2
-        label(32, 36, f"0{phase+1}    {title[phase]}", 26)
-        label(32, 83, "C    /    upper triangle", color=teal)
-        for i in range(8):
-            for j in range(8):
-                task = i//4 + j//4
-                value, fill, color = "", "#e7ebf1", ink
-                if j >= i:
-                    value, fill = task, "#d3e6f1"
-                    if phase == 0 and task == step:
-                        fill, color = teal, "white"
-                    if phase and i == 0 and j < 4:
-                        value, fill = ("s"+str(j), gold) if phase == 1 else (result[j], gold)
-                cell(32+37*j+5*(j//4), 104+37*i+5*(i//4), value, fill, color)
+    def save(name):
+        dest = output / f"syrk_{name}.gif"
+        frames[0].save(dest, save_all=True, append_images=frames[1:],
+                       duration=[1550]*(len(frames)-1)+[3000], loop=0)
+        print(f"Saved {dest}")
+        frames.clear()
 
-        if phase == 0:
-            label(396, 122, "Task ID")
-            label(503, 122, "Tile (row, column)")
-            label(752, 122, "Dots")
-            for t, (r, c) in enumerate([(0, 0), (0, 1), (1, 1)]):
-                y = 170 + 52*t
-                cell(398, y-17, t, gold if step == t else "#d3e6f1")
-                label(555, y, (r, c))
-                label(762, y, 10 if r == c else 16)
-            label(396, 354, "Gray cells keep their original values.", color=teal)
-        else:
-            count = min(step-2, 4)
-            label(396, 83, "X    /    rows 0 to 3", color=teal)
-            label(675, 83, "Partial sums", color=teal)
-            for j, row in enumerate(rows):
-                y = 104 + 45*j
-                for l, x in enumerate(row):
-                    cell(396+46*l, y, x, gold if l == count-1 else "#d3e6f1")
-                label(675, y+17, f"s{j} = {sum(x*y for x,y in zip(rows[0][:count], row))}")
-            if phase == 1:
-                label(396, 319, f"Column {count} of 4", 21)
-                label(396, 360, f"Multiply each highlighted entry by {rows[0][count-1]}.")
-            else:
-                label(396, 319, "Each original entry is 6.", 21)
-                label(396, 360, "C[0, j] = 2 × s[j] + 0.5 × 6")
-        return image
+    title = "SYRK    /    One pair of rows, one output"
+    show(title, ["Select C[0,1]", "Read rows 0 and 1 of X.", "The old value is 6."],
+         [0, 1], focus=[(0, 1)])
+    products = x[0] * x[1]
+    for l in range(4):
+        show(title, [f"Column {l}", f"{x[0,l]} × {x[1,l]} = {products[l]}",
+                     " + ".join(map(str, products[:l+1])) + f" = {sum(products[:l+1])}"],
+             [0, 1], [l], [(0, 1)])
+    show(title, ["Scale and write once", "2 × 7 + ½ × 6 = 17", "C[1,0] stays untouched."],
+         written=[(0, 1)])
+    show(title, ["Complete the triangle", "6 + 5 + 4 + 3 + 2 + 1", "21 updated entries",
+                 "15 untouched entries"], written=active)
+    save("update")
+
+    for width, name, title in [(2, "v07", "V07    /    Two slices of K"),
+                               (1, "v08", "V08    /    One continuous scan")]:
+        show(title, ["Select tile (0,1)", "C[0,2] starts at 8.",
+                     "Two blocks of length 2" if width == 2 else "One loop of length 4"],
+             [0, 2], focus=[(0, 2)], boxes=[(0, 2)])
+        sums = x[0]*x[2]
+        for start in range(0, 4, width):
+            end = start + width
+            show(title, ["C[0,2] in tile (0,1)",
+                         f"lb = {start}" if width == 2 else f"l = {start}",
+                         " + ".join(map(str, sums[start:end])) + f" = {sum(sums[start:end])}",
+                         f"Running sum = {sum(sums[:end])}", "No store yet."],
+                 [0, 2], range(start, end), [(0, 2)], boxes=[(0, 2)])
+        show(title, ["Write C[0,2]", "3 + 2 + 6 + 0 = 11", "2 × 11 + ½ × 8 = 26"],
+             written=[(0, 2)], boxes=[(0, 2)])
+        save(name)
+
+    def tasks(b):
+        ids = np.full((b, b), -1)
+        ids[np.triu_indices(b)] = np.arange(b*(b+1)//2)
+        return ids
+
+    ids = tasks(3)
+    by_row = np.where(ids < 0, -1, np.arange(3)[:, None])
+    for r in range(3):
+        show("V09    /    Split block rows into independent tasks",
+             [f"Block row {r}", f"V08    {3-r} tiles in one task" if r < 2 else "V08    One tile in this task",
+              f"V09 assigns IDs {list(map(int, ids[r,r:]))}.",
+              f"Useful dots in row {r} = {11-4*r}", "Three rows become six tasks."],
+             grid=(by_row, ids), focus=[(r, c) for c in range(r, 3)],
+             headings=("V08   /   row ID", "V09   /   task ID"))
+    save("v09")
+
+    title = "V10    /    Multiply full-width panels"
+    for cells, j in [(off, 2), (diag, 0)]:
+        tmp = dots[:2, j:j+2]
+        show(title, [f"Tile (0,{j//2})", "Left panel   X[0:2, :]",
+                     f"Right panel  X[{j}:{j+2}, :]", "Each panel spans all of K."],
+             [0, 1, j, j+1], focus=cells, boxes=[(0, j)])
+        show(title, ["Dense temporary", *[str(list(map(int, row))) for row in tmp],
+                     "All four dots are useful." if j else "Discard tmp[1,0] = 7."],
+             [0, 1, j, j+1], focus=cells, boxes=[(0, j)])
+        show(title, ["Write selected entries", "C ← 2 × tmp + ½ × C",
+                     f"{len(cells)} stores from four dots."], written=cells, boxes=[(0, j)])
+    save("v10")
+
+    title = "V11    /    Separate the diagonal"
+    show(title, ["V10    Dense product", "15     7", "  7     9",
+                 "The lower 7 is unused."], [0, 1], focus=diag, boxes=[(0, 0)])
+    for count in range(1, 4):
+        i, j = diag[count-1]
+        show(title, ["V11    Triangular dots", f"Compute C[{i},{j}] = {new[i,j]}",
+                     f"{count} of 3 valid entries", "Skip the lower dot entirely."],
+             [i, j], written=diag[:count], boxes=[(0, 0)])
+    show(title, ["Off the diagonal", "All four entries are active.", "Keep the dense dot."],
+         range(4), focus=off, written=diag, boxes=[(0, 2)])
+    save("v11")
+
+    title = "V13    /    One task, four subtiles"
+    show(title, ["Outer tile (0,1)", "L2 = 2 gives one 2 × 2 task.",
+                 "L1 = 1 gives four subtiles."], range(4), focus=off, boxes=[(0, 2)])
+    for q, (i, j) in enumerate(off):
+        show(title, [f"Subtile {q+1} of 4", f"Rows {i} and {j} span all four columns.",
+                     f"dot = {dots[i,j]}", f"C[{i},{j}] = {new[i,j]}", "The same worker continues."],
+             [i, j], written=off[:q+1], boxes=[(0, 2)])
+    save("v13")
+
+    for b, t in [(4, 3), (4, 7), (5, 7)]:
+        r, c = np.triu_indices(b)
+        show("V14    /    Precompute the task coordinates",
+             [f"B = {b}    /    task {t}", f"task_row[{t}] = {r[t]}", f"task_col[{t}] = {c[t]}",
+              "The same ID can move when", "the grid size changes."],
+             grid=(tasks(b), np.column_stack((np.arange(len(r)), r, c))[t-2:t+3]),
+             lookup_id=t, headings=("Task IDs", "Lookup excerpt"), focus=[(r[t], c[t])])
+    save("v14")
+
+    title = "V16    /    Four outputs share one input"
+    group = [(0, j) for j in range(1, 5)]
+    partial = np.cumsum(x[1:5]*x[0], axis=1)
+    for l in range(4):
+        show(title, [f"Reuse X[0,{l}] = {x[0,l]}", *[
+            f"s{q}   +   {x[0,l]} × {x[q+1,l]}    →    {partial[q,l]}" for q in range(4)]],
+            range(5), [l], group)
+    show(title, ["Store the four results", "Dots      7   11   10    8",
+                 "Old C     6    8    2    4", "New C   17   26   21   18",
+                 "Handle remaining dots singly."], written=group)
+    show(title, ["Actual upper loop at i = 0", "The first group begins at j = 0.",
+                 "Columns 0–3 share a scan.", "Columns 4 and 5 form the tail."],
+         focus=[(0, 4), (0, 5)], written=[(0, j) for j in range(4)])
+    show(title, ["Row 0 is complete", "Each tail dot uses all of K.",
+                 "Every entry was written once."], written=[(0, j) for j in range(6)])
+    save("v16")
 
 
-    font = font_manager.findfont("DejaVu Sans")
-    rows = [(1, 2, 3, 1), (2, 0, 1, 2), (3, 1, 2, 0), (1, 0, 2, 3)]
-    result = [2*sum(x*y for x, y in zip(rows[0], row)) + 3 for row in rows]
-    frames = [frame(step) for step in range(8)]
-    frames[0].save(output, save_all=True, append_images=frames[1:],
-                   duration=[1300]*3 + [1100]*4 + [2600], loop=0)
-
-
-def compare_roofline(out):
+def compare_roofline(out, image):
     from itertools import product
     from time import perf_counter
     from numba import get_num_threads, threading_layer
@@ -1241,62 +1354,15 @@ def compare_roofline(out):
     fig = bart.rl.roofline_figure(points, roofs,
         f"SYRK Roofline · V16 vs V17 {backend} ({threads}-thread budget)",
         f"{machine['cpu']} · {threads} threads · Numba {threading_layer()}", notes, theme=bart.THEME)
-    bart.rl.save_figure(fig, out, "v16_v17_roofline")
+    image.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(image, dpi=300, facecolor=fig.get_facecolor())
+    fig.savefig(out / "v16_v17_roofline.svg", facecolor=fig.get_facecolor())
+    print(f"Saved {image}")
     bart.rl.write_csv(points + extra_points, out / "v16_v17_roofline.csv",
                       cpu=machine["cpu"], extra=[("N", "N"), ("K", "K")])
 
 
-
-def main():
-    parser = argparse.ArgumentParser(description="FP64 SYRK benchmark")
-    modes = parser.add_mutually_exclusive_group()
-    for flag, help_text in [
-        ("test", "run correctness checks"),
-        ("compare", "compare 1D/2D tiling, jamming and masking"),
-        ("animate", "render the triangular schedule as a GIF"),
-        ("roofline", "compare V16 and DSYRK using equal thread budgets"),
-        ("tune", "search BS and L2/L1 sizes"),
-    ]:
-        modes.add_argument("--" + flag, action="store_true", help=help_text)
-    parser.add_argument("n", type=int, nargs="?", default=700)
-    parser.add_argument("k", type=int, nargs="?", default=300)
-    parser.add_argument("alpha", type=float, nargs="?", default=1.25)
-    parser.add_argument("beta", type=float, nargs="?", default=-0.4)
-    parser.add_argument("trans", type=str.upper, choices="NTC", nargs="?", default="N")
-    parser.add_argument("uplo", type=str.upper, choices="UL", nargs="?", default="U")
-    parser.add_argument("image", type=Path, nargs="?", help="benchmark or tuning plot path")
-    parser.add_argument("--out", type=Path, default=Path("build/syrk"), help="output directory")
-    args = parser.parse_args()
-    if args.n < 1 or args.k < 1:
-        parser.error("N and K must be positive")
-    if args.test:
-        return test_all()
-    if args.compare:
-        return compare_tiling()
-    args.out.mkdir(parents=True, exist_ok=True)
-    if args.animate:
-        return render_animation(args.out / "syrk.gif")
-    if args.roofline:
-        return compare_roofline(args.out)
-
-    prefix = "syrk_tile_tuning" if args.tune else "syrk_benchmark"
-    img_path = args.image or args.out / f"{prefix}_N{args.n}_K{args.k}.png"
-    img_path.parent.mkdir(parents=True, exist_ok=True)
-    if args.tune:
-        return tune_tiles(args.n, args.k, args.alpha, args.beta, args.trans, args.uplo, img_path)
-
-    benchmark_data = run_benchmark((args.n, args.k), args.alpha, args.beta, args.trans, args.uplo)
-    print(f"N={args.n} K={args.k} TRANS={args.trans} UPLO={args.uplo} (V00 capped at 128 x 128)")
-    print(f"{'Method':33} {'GFLOP/s':>12} {'ms':>12}    Check")
-    for name, gflops, elapsed, correct in benchmark_data:
-        print(f"{name:33} {gflops:12.3f} {elapsed*1000:12.3f}    {'PASS' if correct else 'FAIL'}")
-    if not all(row[3] for row in benchmark_data):
-        raise AssertionError("SYRK reference check failed")
-
-    # Plotting Output
-    names = [row[0] for row in benchmark_data]
-    gflops_vals = [row[1] for row in benchmark_data]
-
+def _plot_benchmark(names, gflops_vals, title, img_path):
     plt.figure(figsize=(16, 6))
     bars = plt.bar(names, gflops_vals, color="skyblue", edgecolor="navy")
 
@@ -1312,15 +1378,81 @@ def main():
         )
 
     plt.ylabel("GFLOP/s (Higher is better)")
-    plt.title(f"Numba SYRK Benchmark Performance (N={args.n}, K={args.k})")
+    plt.title(title)
     plt.xticks(rotation=45, ha="right")
     plt.yscale("log")
+    # Keep the smallest bars and labels visible on the log scale.
+    plt.ylim(min(gflops_vals) / 2, max(gflops_vals) * 1.6)
     plt.grid(True, which="both", ls="--", alpha=0.5)
     plt.tight_layout()
     # save the plot as a PNG file
     plt.savefig(img_path, dpi=300)
 
     plt.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="FP64 SYRK benchmark",
+        epilog="Example: python benchmarks/syrk_numba_bench.py 700 300 doc/syrk_numba_bench_700_300.png",
+    )
+    modes = parser.add_mutually_exclusive_group()
+    for flag, help_text in [
+        ("test", "run correctness checks"),
+        ("compare", "compare 1D/2D tiling, jamming and masking"),
+        ("animate", "render the nine SYRK walkthroughs as GIFs"),
+        ("roofline", "compare V16 and DSYRK using equal thread budgets"),
+        ("tune", "search BS and L2/L1 sizes"),
+    ]:
+        modes.add_argument("--" + flag, action="store_true", help=help_text)
+    parser.add_argument("n", type=int, nargs="?", default=700)
+    parser.add_argument("k", type=int, nargs="?", default=300)
+    parser.add_argument("alpha", type=float, nargs="?", default=1.25)
+    parser.add_argument("beta", type=float, nargs="?", default=-0.4)
+    parser.add_argument("trans", type=str.upper, choices="NTC", nargs="?", default="N")
+    parser.add_argument("uplo", type=str.upper, choices="UL", nargs="?", default="U")
+    parser.add_argument("--image", type=Path, help="PNG path, also accepted as the final argument")
+    parser.add_argument("--out", type=Path, help="output directory (plots default to the current directory)")
+    # Accept a trailing PNG after N, N K, or the full BLAS argument list.
+    argv = sys.argv[1:]
+    if (argv and not argv[-1].startswith("-") and argv[-1].lower().endswith(".png")
+            and (len(argv) == 1 or argv[-2] not in ("--out", "--image"))):
+        argv.insert(-1, "--image")
+    args = parser.parse_args(argv)
+    if args.n < 1 or args.k < 1:
+        parser.error("N and K must be positive")
+    if args.test:
+        return test_all()
+    if args.compare:
+        return compare_tiling()
+    plot_dir = args.out or Path.cwd()
+    data_dir = args.out or Path("build/syrk")
+    if args.animate:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        return render_animations(data_dir)
+    if args.roofline:
+        return compare_roofline(data_dir, args.image or plot_dir / "v16_v17_roofline.png")
+
+    prefix = "syrk_tile_tuning" if args.tune else "syrk_benchmark"
+    img_path = args.image or plot_dir / f"{prefix}_N{args.n}_K{args.k}.png"
+    img_path.parent.mkdir(parents=True, exist_ok=True)
+    if args.tune:
+        return tune_tiles(args.n, args.k, args.alpha, args.beta, args.trans, args.uplo, img_path)
+
+    benchmark_data = run_benchmark((args.n, args.k), args.alpha, args.beta, args.trans, args.uplo)
+    print(f"N={args.n} K={args.k} TRANS={args.trans} UPLO={args.uplo} (V00 capped at 128 x 128)")
+    print(f"{'Method':33} {'GFLOP/s':>12}    Check")
+    for name, gflops, _, correct in benchmark_data:
+        print(f"{name:33} {gflops:12.3f}    {'PASS' if correct else 'FAIL'}")
+    if not all(row[3] for row in benchmark_data):
+        raise AssertionError("SYRK reference check failed")
+
+    _plot_benchmark(
+        [row[0] for row in benchmark_data],
+        [row[1] for row in benchmark_data],
+        f"Numba SYRK Benchmark Performance (N={args.n}, K={args.k})",
+        img_path,
+    )
     print(f"Saved {img_path}")
 
 
